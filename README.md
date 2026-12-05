@@ -54,3 +54,11 @@ Each run only sends when a new slot has started, so extra runs are harmless.
 
 `DRY_RUN=1 FIREBASE_SERVICE_ACCOUNT="$(cat key.json)" node scripts/send-push-schedule.mjs` reads the
 live plan and prints what it would send. It never writes or sends.
+
+## Test on one device
+
+Paste a device's FCM token (the app logs `[FCM] token: …`) into **Test device token** in the dashboard,
+save, and press **Start sending**. Every slot then goes only to that device; `DRY_RUN=1` still blocks
+any send to the topic. The dashboard won't let you clear the token while sending is on.
+
+`node scripts/send-test.mjs <fcm-token> [message-number]` sends one message to one device right away.

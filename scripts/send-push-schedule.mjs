@@ -8,7 +8,10 @@
 // from message 1 after the last one. A run sends only the current slot (missed slots are skipped, never
 // sent in a burst), and claims it in a transaction first, so overlapping or late runs can't send twice.
 //
-// DRY_RUN=1: reads everything and logs what it would send; writes nothing and never calls FCM.
+// Test mode: when json.testToken is set, every slot goes to that one device token instead of the topic.
+//
+// DRY_RUN=1: never sends to the topic (logs what it would send, writes nothing). Test-token sends
+// still go out, so the schedule can be tried on one device while live users stay protected.
 // Logs no message text or tokens (the repo may be public).
 
 import { cert, initializeApp } from "firebase-admin/app";
@@ -25,13 +28,25 @@ export function currentSlot(now, startAt, everyMinutes) {
   return Math.floor((now - start) / every);
 }
 
-/** FCM v1 message for one schedule entry. */
-export function buildMessage(topic, m, slot) {
+/** An FCM registration token: long and contains ':', which a topic name never does. */
+export const isDeviceToken = (t) => typeof t === "string" && t.length >= 100 && t.includes(":");
+
+/** Where a plan sends: { token } in test mode, else { topic }. Throws on a bad test token, never falls back to the topic. */
+export function targetOf(plan) {
+  if (plan.testToken !== undefined && plan.testToken !== null && plan.testToken !== "") {
+    if (!isDeviceToken(plan.testToken)) throw new Error("testToken is not a device token");
+    return { token: plan.testToken };
+  }
+  return { topic: plan.topic || "all" };
+}
+
+/** FCM v1 message for one schedule entry; target is { topic } or { token }. */
+export function buildMessage(target, m, slot) {
   const data = { source: "push_schedule", slot: String(slot) };
   if (m.screen) data.screen = m.screen;
   if (m.route) data.route = m.route;
   return {
-    topic,
+    ...(typeof target === "string" ? { topic: target } : target),
     notification: { title: m.title || undefined, body: m.body || undefined, imageUrl: m.image || undefined },
     data,
     apns: { payload: { aps: { sound: "default", ...(m.image ? { "mutable-content": 1 } : {}) } } },
@@ -54,12 +69,15 @@ async function main() {
   const plan = JSON.parse(config.json);
   const count = plan.messages?.length ?? 0;
   const slot = currentSlot(Date.now(), plan.startAt, plan.everyMinutes);
-  if (config.enabled !== true && !DRY_RUN) return log({ result: "paused" });
+  const target = targetOf(plan);
+  const mode = target.token ? "test_device" : "topic";
+  const dryTopic = DRY_RUN && mode === "topic";
+  if (config.enabled !== true && !dryTopic) return log({ result: "paused", mode });
   if (!count) return log({ result: "no_messages" });
-  if (slot < 0) return log({ result: "not_started" });
+  if (slot < 0) return log({ result: "not_started", mode });
   const index = slot % count;
 
-  if (DRY_RUN) {
+  if (dryTopic) {
     const last = (await stateRef.get()).data()?.lastSlot ?? -1;
     return log({ result: slot > last ? "would_send" : "already_sent", enabled: config.enabled === true, slot, message: index + 1, of: count, topic: plan.topic });
   }
@@ -76,9 +94,9 @@ async function main() {
   if (!previous) return log({ result: "skipped", slot });
 
   try {
-    await getMessaging(app).send(buildMessage(plan.topic || "all", plan.messages[index], slot));
-    await stateRef.set({ lastSentAt: new Date().toISOString(), lastError: null }, { merge: true });
-    log({ result: "sent", slot, message: index + 1, of: count });
+    await getMessaging(app).send(buildMessage(target, plan.messages[index], slot));
+    await stateRef.set({ lastSentAt: new Date().toISOString(), lastError: null, lastTarget: mode }, { merge: true });
+    log({ result: "sent", mode, slot, message: index + 1, of: count });
   } catch (e) {
     // Give the slot back so the next run retries it (only while it's still the current slot).
     await stateRef.set({ lastSlot: previous.last, lastError: String(e.message || e).slice(0, 300) }, { merge: true });
